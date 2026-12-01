@@ -1,7 +1,7 @@
 "use strict";
 const $ = id => document.getElementById(id);
 const state = {groups: [], jobs: [], group: null, view: "archive", next: null, request: 0};
-const labels = {refresh:"刷新群目录", crawl:"续抓", backfill:"补抓历史", doctor:"环境检查"};
+const labels = {refresh:"刷新群目录", crawl:"续抓", backfill:"补抓历史", doctor:"环境检查", "delete-archive":"删除归档"};
 const statuses = {queued:"排队中", running:"运行中", done:"已完成", failed:"失败", uncertain:"未确认"};
 const terminal = j => !["queued","running"].includes(j.status);
 const format = value => value ? new Date(value).toLocaleString("zh-CN", {hour12:false}) : "—";
@@ -95,7 +95,10 @@ function renderHeader() {
   if (!state.group) return;
   const group = state.groups.find(g => g.id === state.group);
   const last = state.jobs.find(j => j.group_id === state.group && j.finished);
-  const top = state.jobs.find(j => j.group_id === state.group && j.status === "done" &&
+  const deletion = state.jobs.find(j => j.group_id === state.group && j.status === "done" &&
+    j.kind === "delete-archive");
+  const top = group?.count && state.jobs.find(j => j.group_id === state.group && j.status === "done" &&
+    (!deletion || j.id > deletion.id) &&
     j.detail === "已到 QQ 当前可见历史顶部");
   $("group-title").textContent = group?.display_name || group?.name || state.group;
   $("group-meta").textContent = "群号 " + state.group + " · 已归档 " + (group?.count || 0) + " 条" +
@@ -103,6 +106,9 @@ function renderHeader() {
   $("coverage").textContent = top ? "已到 QQ 当前可见历史顶部" : "未确认历史顶部";
   $("backfill").disabled = !(group?.count);
   $("export").hidden = !(group?.count);
+  const busy = state.jobs.some(j => j.group_id === state.group && !terminal(j));
+  $("delete-archive").hidden = !(group?.count);
+  $("delete-archive").disabled = busy;
   $("export").href = "/api/export?group=" + encodeURIComponent(state.group);
 }
 async function loadGroups() {
@@ -199,7 +205,7 @@ async function poll() {
     renderHeader();
     const changed = state.jobs.filter(j => terminal(j) && !known.has(j.id));
     if (changed.some(j => j.status === "done" && j.kind !== "doctor")) await loadGroups();
-    if (changed.some(j => j.status === "done" && j.group_id === state.group && j.count > 0)) await loadMessages();
+    if (changed.some(j => j.status === "done" && j.group_id === state.group && (j.count > 0 || j.kind === "delete-archive"))) await loadMessages();
   } finally { polling = false; }
 }
 async function submit(kind) {
@@ -207,6 +213,14 @@ async function submit(kind) {
   await api("/api/jobs", {kind, group_id:state.group});
   await poll();
 }
+$("delete-archive").onclick = safe(async () => {
+  const gid = state.group;
+  const name = $("group-title").textContent;
+  if (!window.confirm(`删除「${name}」（${gid}）的全部本地归档？此操作无法撤销，不会删除 QQ 中的消息。`)) return;
+  error(null);
+  await api("/api/jobs", {kind:"delete-archive", group_id:gid, confirm_group_id:gid});
+  await poll();
+});
 async function loadConfig() {
   const data = await api("/api/config");
   const names = {path:"配置路径",exists:"配置文件",groups:"白名单",archive_dir:"归档目录",

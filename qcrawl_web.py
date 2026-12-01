@@ -96,9 +96,13 @@ def job_args(body):
     kind = body.get("kind")
     if kind in ("refresh", "doctor"):
         return kind, None, ["list-group", "--refresh", "--json"] if kind == "refresh" else ["doctor"]
-    if kind not in ("crawl", "backfill"):
+    if kind not in ("crawl", "backfill", "delete-archive"):
         raise ValueError("未知任务类型")
     gid = group_id(body.get("group_id"))
+    if kind == "delete-archive":
+        if body.get("confirm_group_id") != gid:
+            raise ValueError("删除归档需要确认目标群号")
+        return kind, gid, ["delete-archive", "--group-id", gid, "--yes"]
     args = ["crawl", "--group-id", gid]
     if kind == "backfill":
         args.append("--backfill")
@@ -130,6 +134,9 @@ class Jobs:
             active = [j for j in self.items if j["status"] in ("queued", "running")]
             if any(j["kind"] == kind and j["group_id"] == gid for j in active):
                 raise ValueError("相同任务已在队列中")
+            if gid is not None and any(j["group_id"] == gid and
+                                       "delete-archive" in (kind, j["kind"]) for j in active):
+                raise ValueError("该群已有归档任务，请等它结束")
             if len(active) >= 8:
                 raise ValueError("任务队列已满")
             self.number += 1
@@ -152,11 +159,14 @@ class Jobs:
                           "uncertain" if result.returncode == 2 and item["kind"] in ("crawl", "backfill") else "failed")
                 detail = (result.stderr.strip() or "命令未返回说明")[-2000:] if status != "done" else ""
                 count = None
-                if status == "done" and item["kind"] in ("crawl", "backfill"):
+                if status == "done" and item["kind"] in ("crawl", "backfill", "delete-archive"):
                     fields = result.stdout.strip().split("\t", 3)
                     if len(fields) >= 3 and fields[2].isdigit():
                         count = int(fields[2])
-                        detail = fields[3] if len(fields) == 4 else "已与本地归档对齐"
+                        if item["kind"] == "delete-archive":
+                            detail = f"已删除 {count} 条本地归档"
+                        else:
+                            detail = fields[3] if len(fields) == 4 else "已与本地归档对齐"
                 elif status == "done" and item["kind"] == "doctor":
                     detail = result.stdout.strip().splitlines()[-1] if result.stdout.strip() else ""
                 elif status == "done" and item["kind"] == "refresh":

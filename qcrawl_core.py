@@ -491,6 +491,18 @@ def connect_archive(directory, writable):
     return db
 
 
+def delete_archive(directory, gid):
+    path = directory / 'archive.sqlite3'
+    if not path.exists():
+        return 0
+    db = sqlite3.connect(path.resolve().as_uri() + '?mode=rw', uri=True)
+    try:
+        with db:
+            return db.execute('DELETE FROM messages WHERE group_id=?', (gid,)).rowcount
+    finally:
+        db.close()
+
+
 def load_head(db, gid):
     return [json.loads(row[0]) for row in db.execute(
         'SELECT payload FROM messages WHERE group_id=? ORDER BY seq ASC LIMIT 6', (gid,))]
@@ -633,7 +645,7 @@ def lock_ui():
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         os.close(fd)
-        raise CrawlError('已有 qcrawl 命令正在操作 QQ，请等它结束') from None
+        raise CrawlError('已有 qcrawl 命令正在操作 QQ 或归档，请等它结束') from None
     except OSError:
         os.close(fd)
         raise
@@ -660,6 +672,9 @@ def main():
         sub.add_argument('--max-pages', type=int, default=50 if command == 'crawl' else 5)
     export = subs.add_parser('export', help='将已归档记录按顺序输出为 JSONL')
     export.add_argument('--group-id', required=True)
+    delete = subs.add_parser('delete-archive', help='删除指定群的全部本地归档，不影响 QQ')
+    delete.add_argument('--group-id', required=True)
+    delete.add_argument('--yes', action='store_true', help='确认永久删除，无需交互输入')
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING,
                         format='%(levelname)s [%(run)s] %(message)s')
@@ -691,6 +706,23 @@ def main():
             raise CrawlError('--backfill 不能和 --limit 同用')
         if limit is not None and limit < 1:
             raise CrawlError('--limit 必须是正整数')
+        if args.cmd == 'delete-archive':
+            gid = args.group_id
+            if not re.fullmatch(r'[0-9]{5,}', gid):
+                raise CrawlError('请指定有效的 --group-id')
+            if not args.yes:
+                if not sys.stdin.isatty():
+                    raise CrawlError('非交互模式需要 --yes 确认删除')
+                try:
+                    confirmed = input(f'将删除群 {gid} 的全部本地归档，无法撤销。请输入群号确认：')
+                except EOFError:
+                    confirmed = ''
+                if confirmed.strip() != gid:
+                    raise CrawlError('已取消删除')
+            ui_fd = lock_ui()
+            count = delete_archive(data, gid)
+            print(f'{gid}\tdeleted\t{count}')
+            return 0
         if args.cmd == 'export':
             db = connect_archive(data, False)
             if db is None:

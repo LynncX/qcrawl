@@ -329,12 +329,19 @@ class QQ:
                 continue
             parts = {cls: n for n in self.walk(row) for cls in self.classes(n)}
             body = parts.get('message-content__wrapper') or parts.get('gray-tip-message')
-            sender = parts.get('group-member-label')
+            legacy_sender = self.labels(parts.get('group-member-label'))
+            # Only use the message's own header, never a quoted message or @mention.
+            container = next((n for n in self.children(row) if 'message-container' in self.classes(n)), None)
+            header = ({cls: n for n in self.children(container) for cls in self.classes(n)}
+                      if container is not None else {})
+            avatar = header.get('avatar-span')
+            sender = (self.labels(header.get('user-name'))
+                      or (avatar.get_name().strip() if avatar is not None else ''))
             stamp = parts.get('message__timestamp')
             text = self.labels(body)
             kinds = [kind for cls, kind in [('mix-message__container--pic', 'image'),
                                             ('file-message', 'file')] if cls in parts]
-            records.append(dict(sender=self.labels(sender), text=text,
+            records.append(dict(sender=sender, legacy_sender=legacy_sender, text=text,
                                 timestamp_label=self.labels(stamp), attachments=kinds,
                                 unsupported=not bool(text or kinds)))
         return records
@@ -440,13 +447,23 @@ def message_keys(records):
 
 
 def anchor_end(history, page):
-    history, page = message_keys(history), message_keys(page)
+    history_keys, page_keys = message_keys(history), message_keys(page)
+
+    def matches_tail(start, size):
+        for offset in range(size):
+            old = history_keys[-size + offset]
+            new = page_keys[start + offset]
+            if 'legacy_sender' not in history[-size + offset]:
+                new = (page[start + offset].get('legacy_sender', new[0]), *new[1:])
+            if old != new:
+                return False
+        return True
+
     n = min(6, len(history), len(page))
     if n < min(2, len(history)) or n == 0:
         return None
     for size in range(n, min(2, len(history)) - 1, -1):
-        tail = history[-size:]
-        matches = [i + size for i in range(len(page) - size + 1) if page[i:i + size] == tail]
+        matches = [i + size for i in range(len(page) - size + 1) if matches_tail(i, size)]
         if len(matches) == 1:
             return matches[0]
         if matches:

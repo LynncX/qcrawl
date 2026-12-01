@@ -4,6 +4,15 @@ from qcrawl_core import overlap, group_counts, group_number
 
 
 class CrawlTests(unittest.TestCase):
+    def test_legacy_anchor_survives_sender_metadata_upgrade(self):
+        from qcrawl_core import anchor_end
+        old = [dict(msg("a"), sender="群主"), dict(msg("b"), sender="")]
+        new = [dict(msg("a"), sender="Alice", legacy_sender="群主"),
+               dict(msg("b"), sender="Bob", legacy_sender="")]
+        self.assertEqual(anchor_end(old, new + [msg("c")]), 2)
+        self.assertIsNone(anchor_end(old, new + new))
+        self.assertIsNone(anchor_end(new, [dict(new[0], sender="Eve"), new[1]]))
+
     def test_overlap_keeps_repeated_messages(self):
         self.assertEqual(overlap(['a', 'a', 'b'], ['a', 'b', 'c']), 2)
         self.assertEqual(overlap(['a'], ['b']), 0)

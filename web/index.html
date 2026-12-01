@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>qcrawl · 本地归档</title><link rel="stylesheet" href="/app.css"><script src="/app.js" defer></script>
+</head>
+<body>
+<div id="layout">
+<aside id="sidebar">
+  <div class="brand">qcrawl<span>本地 QQ 消息归档</span></div>
+  <nav aria-label="主导航"><button data-view="archive" aria-current="page">群聊归档</button><button data-view="jobs">任务记录</button><button data-view="settings">设置</button></nav>
+  <section id="directory">
+    <header><h2>群聊</h2><button id="refresh">刷新</button></header>
+    <input id="group-filter" aria-label="搜索群聊" placeholder="搜索群名 / 群号">
+    <div id="groups"></div>
+    <form id="group-form"><input id="group-id" aria-label="群号" placeholder="输入群号" inputmode="numeric" pattern="[0-9]{5,24}" required><button>打开</button></form>
+  </section>
+</aside>
+<div id="resize" tabindex="0" role="separator" aria-label="调整侧栏宽度" aria-orientation="vertical" aria-controls="sidebar"></div>
+<main>
+<div class="topline"><button id="toggle" aria-label="折叠侧栏" aria-controls="sidebar" aria-expanded="true">☰ <span>侧栏</span></button><span>本机工作台</span></div>
+<div id="alert" role="alert" hidden></div>
+<section id="archive" class="page">
+  <header class="heading"><div><p class="eyebrow">群聊归档</p><h1 id="group-title">选择一个群聊</h1><p id="group-meta" class="muted"></p></div>
+  <div id="actions" hidden><button class="primary" id="crawl">续抓</button><button id="backfill">补抓历史</button><a class="button" id="export">导出 JSONL</a></div></header>
+  <p id="coverage" class="coverage" hidden></p>
+  <div id="tabs" hidden><button id="chat-tab" aria-pressed="true">聊天记录</button><button id="analysis-tab" aria-pressed="false">分析简报 <small>待启用</small></button></div>
+  <div id="chat" hidden><input id="message-filter" aria-label="搜索消息" placeholder="搜索消息内容或发送者" maxlength="200"><button id="older" hidden>加载更早消息</button><div id="messages"></div></div>
+  <div id="analysis" class="empty" hidden>分析简报暂未启用。本地归档和搜索无需模型。</div>
+  <p id="welcome" class="empty">从侧栏选择群聊，或输入群号开始。没有目录时，可先刷新 QQ 群聊列表。</p>
+</section>
+<section id="jobs" class="page" hidden><p class="eyebrow">工作台</p><h1>任务记录</h1><p class="muted">任务串行执行。这里只显示本次工作台会话的任务。</p><div id="job-list"></div></section>
+<section id="settings" class="page" hidden><p class="eyebrow">工作台</p><h1>设置</h1><p class="muted">此处显示生效配置。修改 TOML 后可重新读取。</p><div class="settings-actions"><button id="reload">重新读取</button><button id="doctor">检查 QQ / AT-SPI</button></div><dl id="config"></dl></section>
+</main>
+<footer><button id="show-jobs">任务记录</button><span id="task-status" role="status">暂无任务</span><span class="local">数据留在本机</span></footer>
+</div>
+</body></html>

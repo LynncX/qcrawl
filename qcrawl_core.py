@@ -627,6 +627,8 @@ def main():
     parser = argparse.ArgumentParser(description='通过本地 QQ 的 AT-SPI 归档群聊')
     parser.add_argument('--verbose', action='store_true', help='记录无障碍操作（不输出聊天正文）')
     subs = parser.add_subparsers(dest='cmd', required=True)
+    web = subs.add_parser('web', help='启动本地 Web 工作台')
+    web.add_argument('--port', type=int, default=8765)
     subs.add_parser('doctor', help='检查配置、桌面会话和 QQ')
     subs.add_parser('config', help='显示配置路径及生效值')
     ls = subs.add_parser('list-group', help='遍历 QQ 群聊目录，不依赖白名单')
@@ -645,6 +647,13 @@ def main():
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING,
                         format='%(levelname)s [%(run)s] %(message)s')
     ui_fd = None
+    if args.cmd == 'web':
+        from qcrawl_web import serve
+        try:
+            return serve(args.port)
+        except (CrawlError, OSError) as exc:
+            print(f'qcrawl: {exc}', file=sys.stderr)
+            return 1
     try:
         cfg, groups, data, delay, ttl = settings()
         cache = group_cache_path()

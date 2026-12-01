@@ -328,7 +328,7 @@ class QQ:
             if 'message' not in self.classes(row):
                 continue
             parts = {cls: n for n in self.walk(row) for cls in self.classes(n)}
-            body = parts.get('message-content__wrapper')
+            body = parts.get('message-content__wrapper') or parts.get('gray-tip-message')
             sender = parts.get('group-member-label')
             stamp = parts.get('message__timestamp')
             text = self.labels(body)
@@ -364,13 +364,62 @@ class QQ:
                 return
         raise CrawlError(f'QQ 聊天区域未暴露 {action}')
 
+    def chat_edge(self, expected, edge):
+        area = self.message_view(expected)
+        if area is None:
+            raise CrawlError('群聊已切换，已停止')
+        track = self.find(area, 'v-scrollbar-track')
+        thumb = self.find(area, 'v-scrollbar-thumb')
+        if track is None or thumb is None:
+            return None
+        track = track.get_extents(self.a.CoordType.WINDOW)
+        thumb = thumb.get_extents(self.a.CoordType.WINDOW)
+        if not 0 < thumb.height <= track.height:
+            return None
+        if edge == 'top':
+            return abs(thumb.y - track.y) <= 2
+        return abs(thumb.y + thumb.height - track.y - track.height) <= 2
+
+    def reveal_older_row(self, expected):
+        area = self.message_view(expected)
+        if area is None:
+            raise CrawlError('群聊已切换，已停止')
+        view = self.find(area, 'chat-msg-area__vlist')
+        if view is None:
+            return False
+        top = view.get_extents(self.a.CoordType.WINDOW).y
+        candidates = []
+        for row in self.walk(view):
+            if 'message' in self.classes(row):
+                rect = row.get_extents(self.a.CoordType.WINDOW)
+                if rect.height > 0 and rect.y < top:
+                    candidates.append((rect.y, row))
+        if not candidates:
+            return False
+        # Move a rendered row above the viewport into view without jumping a page.
+        row = min(candidates, key=lambda item: abs(item[0] - (top - 200)))[1]
+        self.audit.info('scroll_to TOP_EDGE %s', row.path)
+        return row.scroll_to(self.a.ScrollType.TOP_EDGE)
+
     def changed_page(self, expected, before, action):
-        for _ in range(3):
-            self.scroll_chat(expected, action)
-            time.sleep(.25)
+        small = 'scrollBackward' if action == 'scrollUp' else 'scrollForward'
+        keys = message_keys(before)
+        for step in (small, action, small):
+            self.scroll_chat(expected, step)
+            time.sleep(.35)
             page = self.snapshot(expected)
-            if page and message_keys(page) != message_keys(before):
+            if page and message_keys(page) != keys:
                 return page
+        if action == 'scrollUp' and self.chat_edge(expected, 'top') is not True:
+            for _ in range(4):
+                if not self.reveal_older_row(expected):
+                    break
+                time.sleep(.35)
+                page = self.snapshot(expected)
+                if page and message_keys(page) != keys:
+                    return page
+                if self.chat_edge(expected, 'top') is True:
+                    break
         return None
 
     def latest(self, name):
@@ -379,6 +428,8 @@ class QQ:
         for _ in range(30):
             newer = self.changed_page(name, page, 'scrollDown')
             if newer is None:
+                if self.chat_edge(name, 'bottom') is False:
+                    raise CrawlError('滚动无进展且尚未到底，不能确认最新消息')
                 return page
             page = newer
         raise CrawlError('未能定位到会话底部')
@@ -423,42 +474,72 @@ def connect_archive(directory, writable):
     return db
 
 
-def capture(qq, gid, db, max_pages, check=False, limit=None):
-    history = load_tail(db, gid) if db else []
-    if check and not history:
-        return 'uncertain', 0, '尚未归档'
+def load_head(db, gid):
+    return [json.loads(row[0]) for row in db.execute(
+        'SELECT payload FROM messages WHERE group_id=? ORDER BY seq ASC LIMIT 6', (gid,))]
+
+
+def capture(qq, gid, db, max_pages, check=False, limit=None, backfill=False):
+    history = (load_head if backfill else load_tail)(db, gid) if db else []
+    if not history and (check or backfill):
+        return 'uncertain', 0, '尚未归档，请先运行 crawl'
     name = qq.groups(gid)
     page = qq.latest(name)
     merged = page
+    detail = ''
+    records = None
+    reached_top = False
     for attempt in range(max_pages + 1):
-        if history and (end := anchor_end(history, merged)) is not None:
+        if history and not backfill and (end := anchor_end(history, merged)) is not None:
             records = merged[end:][:limit]
             break
         if not history and limit is not None and len(merged) >= limit:
             records = merged[-limit:]
+            detail = '已达到条数上限，未确认历史顶部'
             break
-        older = None if attempt == max_pages else qq.changed_page(name, page, 'scrollUp')
+        if attempt == max_pages:
+            detail = '已达到翻页上限，未确认历史顶部'
+            break
+        older = qq.changed_page(name, page, 'scrollUp')
         if older is None:
-            if history:
-                return 'uncertain', 0, '没有找到唯一的续抓锚点，未写入'
-            records = merged
+            edge = getattr(qq, 'chat_edge', lambda *_: None)(name, 'top')
+            if edge is True:
+                reached_top = True
+                detail = '已到 QQ 当前可见历史顶部'
+            elif edge is False:
+                detail = '滚动无进展，且滚动条未到顶'
+            else:
+                detail = '滚动无进展，未能确认历史顶部'
             break
-        n = overlap(message_keys(older), message_keys(page))
-        if n < 2 or n == len(older):
-            if history:
-                return 'uncertain', 0, '相邻页面无法可靠对齐，未写入'
-            records = merged
+        n = overlap(message_keys(older), message_keys(merged))
+        if n < 2:
+            detail = '相邻页面无法可靠对齐，未确认历史顶部'
             break
         merged = older[:-n] + merged
         page = older
+    if records is None:
+        if backfill:
+            end = anchor_end(history[::-1], merged[::-1])
+            if end is None:
+                return 'uncertain', 0, f'{detail}；未找到归档开头的唯一锚点，未写入'
+            records = merged[:len(merged) - end]
+            if not records and not reached_top:
+                return 'uncertain', 0, detail
+        elif history:
+            return 'uncertain', 0, f'{detail}；未找到续抓锚点，未写入'
+        else:
+            records = merged
     if not check and records:
         with db:
-            seq = db.execute('SELECT COALESCE(MAX(seq),0) FROM messages WHERE group_id=?', (gid,)).fetchone()[0]
-            if load_tail(db, gid) != history:
+            db.execute('BEGIN IMMEDIATE')
+            bound = ('MIN' if backfill else 'MAX')
+            seq = db.execute(f'SELECT COALESCE({bound}(seq),0) FROM messages WHERE group_id=?', (gid,)).fetchone()[0]
+            if (load_head if backfill else load_tail)(db, gid) != history:
                 raise CrawlError('归档在扫描期间被修改，请重新运行')
+            start = seq - len(records) if backfill else seq + 1
             db.executemany('INSERT INTO messages VALUES (?,?,?)',
-                           ((gid, seq + i, json.dumps(r, ensure_ascii=False)) for i, r in enumerate(records, 1)))
-    return ('updated' if records else 'unchanged'), len(records), ('首次归档，无法保证已到最早消息' if not history else '')
+                           ((gid, start + i, json.dumps(r, ensure_ascii=False)) for i, r in enumerate(records)))
+    return ('updated' if records else 'unchanged'), len(records), detail
 
 
 def settings():
@@ -555,6 +636,7 @@ def main():
         sub = subs.add_parser(command, help=help_text)
         sub.add_argument('--group-id', action='append', help='真实 QQ 群号；可重复指定')
         if command == 'crawl':
+            sub.add_argument('--backfill', action='store_true', help='补抓现有归档之前的消息，不重写已归档记录')
             sub.add_argument('--limit', type=int, help='每群本次最多新增多少条消息')
         sub.add_argument('--max-pages', type=int, default=50 if command == 'crawl' else 5)
     export = subs.add_parser('export', help='将已归档记录按顺序输出为 JSONL')
@@ -578,6 +660,9 @@ def main():
                 print_groups(cached, args.json)
                 return 0
         limit = getattr(args, 'limit', None)
+        backfill = getattr(args, 'backfill', False)
+        if backfill and limit is not None:
+            raise CrawlError('--backfill 不能和 --limit 同用')
         if limit is not None and limit < 1:
             raise CrawlError('--limit 必须是正整数')
         if args.cmd == 'export':
@@ -618,7 +703,7 @@ def main():
             try:
                 for gid in ids:
                     try:
-                        status, count, detail = capture(qq, gid, db, args.max_pages, args.cmd == 'check', limit)
+                        status, count, detail = capture(qq, gid, db, args.max_pages, args.cmd == 'check', limit, backfill)
                     except (CrawlError, qq.glib_error) as exc:
                         status, count, detail = 'uncertain', 0, str(exc)
                     if status == 'uncertain':

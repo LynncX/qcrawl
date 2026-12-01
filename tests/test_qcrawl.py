@@ -215,6 +215,58 @@ class HistoryTests(unittest.TestCase):
                              [-1, 0, 1, 2, 3, 4])
             db.close()
 
+    def test_backfill_keeps_unaligned_segments_without_changing_archive(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import Mock
+        from qcrawl_core import archive_export, capture, connect_archive, delete_archive
+
+        qq = Mock()
+        qq.latest.return_value = list(map(msg, 'cdef'))
+        qq.recover_older_overlap.return_value = None
+        with TemporaryDirectory() as temp:
+            directory = Path(temp)
+            db = connect_archive(directory, True)
+            capture(qq, "12345", db, 0)
+            original = list(archive_export(db, "12345"))
+            qq.latest.return_value = list(map(msg, 'wxyz'))
+            qq.changed_page.return_value = list(map(msg, 'ab'))
+            for _ in range(2):
+                status, count, detail = capture(qq, "12345", db, 5, backfill=True)
+                self.assertEqual((status, count), ('uncertain', 0))
+                self.assertIn('6 条已保存在待对齐片段中', detail)
+            self.assertEqual(list(archive_export(db, "12345")), original)
+            self.assertCountEqual(
+                [row['messages'] for row in archive_export(db, "12345", unmerged=True)],
+                [list(map(msg, 'wxyz')), list(map(msg, 'ab'))],
+            )
+            db.close()
+            self.assertEqual(delete_archive(directory, "12345"), 4)
+            db = connect_archive(directory, False)
+            self.assertEqual(list(archive_export(db, "12345", unmerged=True)), [])
+            db.close()
+
+    def test_backfill_recovers_a_skipped_overlap_before_writing(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import Mock, patch
+        from qcrawl_core import QQ, capture, connect_archive, load_tail
+
+        qq = QQ.__new__(QQ)
+        qq.groups = Mock(return_value=('example',))
+        qq.latest = Mock(return_value=list(map(msg, 'cdef')))
+        qq.changed_page = Mock(side_effect=[list(map(msg, 'xy')), None])
+        qq.chat_edge = Mock(return_value=True)
+        qq.scroll_chat = Mock()
+        qq.snapshot = Mock(side_effect=[list(map(msg, 'za')), list(map(msg, 'abcd'))])
+        with TemporaryDirectory() as temp, patch('qcrawl_core.time.sleep'):
+            db = connect_archive(Path(temp), True)
+            capture(qq, '12345', db, 0)
+            self.assertEqual(capture(qq, '12345', db, 5, backfill=True)[:2], ('updated', 2))
+            self.assertEqual(qq.scroll_chat.call_count, 2)
+            self.assertEqual(load_tail(db, '12345'), list(map(msg, 'abcdef')))
+            db.close()
+
     def test_small_scroll_then_fallback(self):
         from unittest.mock import Mock, patch
         from qcrawl_core import QQ

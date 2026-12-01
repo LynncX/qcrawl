@@ -12,7 +12,7 @@ import sys
 import threading
 from urllib.parse import parse_qs, urlsplit
 
-from qcrawl_core import CrawlError, connect_archive, group_cache_path, read_group_cache, settings
+from qcrawl_core import CrawlError, archive_export, connect_archive, has_unmerged, group_cache_path, read_group_cache, settings
 
 ROOT = Path(__file__).resolve().parent
 GROUP_ID = re.compile(r"[0-9]{5,24}")
@@ -53,6 +53,9 @@ def directory():
         if db is not None:
             for gid, count in db.execute("SELECT group_id, count(*) FROM messages GROUP BY group_id"):
                 groups.setdefault(gid, {"id": gid, "name": gid})["count"] = count
+        if has_unmerged(db):
+            for gid, count in db.execute("SELECT group_id, count(*) FROM unmerged GROUP BY group_id"):
+                groups.setdefault(gid, {"id": gid, "name": gid, "count": 0})["unmerged_count"] = count
     for row in groups.values():
         row["whitelisted"] = row["id"] in whitelist
     return {"groups": list(groups.values()), "cached_at": clock_for_path(cache) if cached is not None else None}
@@ -235,11 +238,11 @@ class Handler(BaseHTTPRequestHandler):
                     if target.path == "/api/export":
                         if db is None:
                             return self.reply({"error": "尚无本地归档"}, 404)
-                        rows = db.execute("SELECT seq,payload FROM messages WHERE group_id=? ORDER BY seq", (gid,))
-                        self.headers_for(200, "application/x-ndjson", filename=f"qcrawl-{gid}.jsonl")
-                        for seq, payload in rows:
-                            self.wfile.write((json.dumps({"group_id": gid, "seq": seq, **json.loads(payload)},
-                                                         ensure_ascii=False) + "\n").encode())
+                        unmerged = query.get("unmerged") == ["1"]
+                        suffix = "-unmerged" if unmerged else ""
+                        self.headers_for(200, "application/x-ndjson", filename=f"qcrawl-{gid}{suffix}.jsonl")
+                        for row in archive_export(db, gid, unmerged):
+                            self.wfile.write((json.dumps(row, ensure_ascii=False) + "\n").encode())
                         return
                     term = query.get("q", [""])[0][:200]
                     before = query.get("before", [None])[0]

@@ -1,6 +1,7 @@
 """QQ accessibility backend and local archive commands."""
 import argparse
 import fcntl
+import hashlib
 import json
 import logging
 import os
@@ -429,6 +430,19 @@ class QQ:
                     break
         return None
 
+    def recover_older_overlap(self, expected, merged):
+        # A coarse upward scroll can jump past the overlap. Walk back down
+        # in small steps until we can stitch without leaving a gap.
+        keys = message_keys(merged)
+        for _ in range(6):
+            self.scroll_chat(expected, 'scrollForward')
+            time.sleep(.35)
+            page = self.snapshot(expected)
+            n = overlap(message_keys(page), keys)
+            if n >= 2 and n < len(page):
+                return page, n
+        return None
+
     def latest(self, name):
         wait_for(lambda: self.message_view(name), '打开群聊后无法验证聊天标题')
         page = wait_for(lambda: self.snapshot(name), '没有可读取的消息；不能确认此群为空')
@@ -484,11 +498,44 @@ def connect_archive(directory, writable):
         os.close(fd)
         db = sqlite3.connect(path)
         db.execute('CREATE TABLE IF NOT EXISTS messages (group_id TEXT, seq INTEGER, payload TEXT, PRIMARY KEY(group_id, seq))')
+        db.execute('CREATE TABLE IF NOT EXISTS unmerged (group_id TEXT, digest TEXT, captured_at INTEGER, '
+                   'payload TEXT, PRIMARY KEY(group_id, digest))')
     else:
         if not path.exists():
             return None
         db = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)
     return db
+
+
+def has_unmerged(db):
+    return db is not None and db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='unmerged'").fetchone() is not None
+
+
+def save_unmerged(db, gid, segments):
+    count = 0
+    for segment in segments:
+        if not segment:
+            continue
+        raw = json.dumps(segment, ensure_ascii=False, sort_keys=True)
+        digest = hashlib.sha256(raw.encode()).hexdigest()
+        db.execute('INSERT OR IGNORE INTO unmerged VALUES (?,?,?,?)', (gid, digest, int(time.time()), raw))
+        count += len(segment)
+    return count
+
+
+def archive_export(db, gid, unmerged=False):
+    if unmerged:
+        if has_unmerged(db):
+            for digest, captured_at, payload in db.execute(
+                'SELECT digest,captured_at,payload FROM unmerged WHERE group_id=? ORDER BY captured_at,digest', (gid,)
+            ):
+                yield dict(group_id=gid, segment=digest, captured_at=captured_at, messages=json.loads(payload))
+        return
+    for seq, payload in db.execute(
+        'SELECT seq,payload FROM messages WHERE group_id=? ORDER BY seq', (gid,)
+    ):
+        yield dict(group_id=gid, seq=seq, **json.loads(payload))
 
 
 def delete_archive(directory, gid):
@@ -498,7 +545,10 @@ def delete_archive(directory, gid):
     db = sqlite3.connect(path.resolve().as_uri() + '?mode=rw', uri=True)
     try:
         with db:
-            return db.execute('DELETE FROM messages WHERE group_id=?', (gid,)).rowcount
+            count = db.execute('DELETE FROM messages WHERE group_id=?', (gid,)).rowcount
+            if has_unmerged(db):
+                db.execute('DELETE FROM unmerged WHERE group_id=?', (gid,))
+            return count
     finally:
         db.close()
 
@@ -518,6 +568,16 @@ def capture(qq, gid, db, max_pages, check=False, limit=None, backfill=False):
     detail = ''
     records = None
     reached_top = False
+    detached = []
+
+    def uncertain(reason):
+        if not check:
+            with db:
+                count = save_unmerged(db, gid, [merged, *detached])
+            if count:
+                reason += f'；{count} 条已保存在待对齐片段中（可能含重复）'
+        return 'uncertain', 0, reason
+
     for attempt in range(max_pages + 1):
         if history and not backfill and (end := anchor_end(history, merged)) is not None:
             records = merged[end:][:limit]
@@ -527,7 +587,7 @@ def capture(qq, gid, db, max_pages, check=False, limit=None, backfill=False):
             detail = '已达到条数上限，未确认历史顶部'
             break
         if attempt == max_pages:
-            detail = '已达到翻页上限，未确认历史顶部'
+            detail = f'已达到翻页上限（{max_pages}），未确认历史顶部'
             break
         older = qq.changed_page(name, page, 'scrollUp')
         if older is None:
@@ -542,29 +602,37 @@ def capture(qq, gid, db, max_pages, check=False, limit=None, backfill=False):
             break
         n = overlap(message_keys(older), message_keys(merged))
         if n < 2:
-            detail = '相邻页面无法可靠对齐，未确认历史顶部'
-            break
+            recover = getattr(qq, 'recover_older_overlap', None) if backfill else None
+            recovered = recover(name, merged) if recover is not None else None
+            if recovered is None:
+                detached.append(older)
+                detail = '相邻页面无法可靠对齐，未确认历史顶部'
+                break
+            older, n = recovered
         merged = older[:-n] + merged
         page = older
     if records is None:
         if backfill:
             end = anchor_end(history[::-1], merged[::-1])
             if end is None:
-                return 'uncertain', 0, f'{detail}；未找到归档开头的唯一锚点，未写入'
+                return uncertain(f'{detail}；未能与归档开头可靠对齐')
             records = merged[:len(merged) - end]
             if not records and not reached_top:
-                return 'uncertain', 0, detail
+                return uncertain(detail)
         elif history:
-            return 'uncertain', 0, f'{detail}；未找到续抓锚点，未写入'
+            return uncertain(f'{detail}；未能与归档末尾可靠对齐')
         else:
             records = merged
-    if not check and records:
+    if not check and (records or detached):
         with db:
             db.execute('BEGIN IMMEDIATE')
             bound = ('MIN' if backfill else 'MAX')
             seq = db.execute(f'SELECT COALESCE({bound}(seq),0) FROM messages WHERE group_id=?', (gid,)).fetchone()[0]
             if (load_head if backfill else load_tail)(db, gid) != history:
                 raise CrawlError('归档在扫描期间被修改，请重新运行')
+            if detached:
+                count = save_unmerged(db, gid, detached)
+                detail += f'；另有 {count} 条保存在待对齐片段中'
             start = seq - len(records) if backfill else seq + 1
             db.executemany('INSERT INTO messages VALUES (?,?,?)',
                            ((gid, start + i, json.dumps(r, ensure_ascii=False)) for i, r in enumerate(records)))
@@ -669,9 +737,10 @@ def main():
         if command == 'crawl':
             sub.add_argument('--backfill', action='store_true', help='补抓现有归档之前的消息，不重写已归档记录')
             sub.add_argument('--limit', type=int, help='每群本次最多新增多少条消息')
-        sub.add_argument('--max-pages', type=int, default=50 if command == 'crawl' else 5)
+        sub.add_argument('--max-pages', type=int, help='翻页上限（续抓 50，补抓 150，检查 5）')
     export = subs.add_parser('export', help='将已归档记录按顺序输出为 JSONL')
     export.add_argument('--group-id', required=True)
+    export.add_argument('--unmerged', action='store_true', help='导出待对齐片段，每行一个片段')
     delete = subs.add_parser('delete-archive', help='删除指定群的全部本地归档，不影响 QQ')
     delete.add_argument('--group-id', required=True)
     delete.add_argument('--yes', action='store_true', help='确认永久删除，无需交互输入')
@@ -728,10 +797,8 @@ def main():
             if db is None:
                 raise CrawlError('没有本地归档')
             try:
-                for seq, payload in db.execute(
-                    'SELECT seq,payload FROM messages WHERE group_id=? ORDER BY seq', (args.group_id,)
-                ):
-                    print(json.dumps(dict(group_id=args.group_id, seq=seq, **json.loads(payload)), ensure_ascii=False))
+                for row in archive_export(db, args.group_id, args.unmerged):
+                    print(json.dumps(row, ensure_ascii=False))
             finally:
                 db.close()
             return 0
@@ -739,6 +806,8 @@ def main():
             ids = list(dict.fromkeys(args.group_id or groups))
             if not ids or any(not re.fullmatch(r'[0-9]{5,}', gid) for gid in ids):
                 raise CrawlError('请指定有效的 --group-id 或先填写 config.toml 的 groups 白名单')
+            if args.max_pages is None:
+                args.max_pages = 150 if backfill else 50 if args.cmd == 'crawl' else 5
             if not 0 <= args.max_pages <= 500:
                 raise CrawlError('--max-pages 必须在 0 到 500 之间')
         if not os.environ.get('DBUS_SESSION_BUS_ADDRESS'):

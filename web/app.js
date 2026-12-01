@@ -102,12 +102,15 @@ function renderHeader() {
     j.detail === "已到 QQ 当前可见历史顶部");
   $("group-title").textContent = group?.display_name || group?.name || state.group;
   $("group-meta").textContent = "群号 " + state.group + " · 已归档 " + (group?.count || 0) + " 条" +
+    (group?.unmerged_count ? " · 待对齐 " + group.unmerged_count + " 个片段" : "") +
     (last ? " · 最近任务 " + format(last.finished) : "");
   $("coverage").textContent = top ? "已到 QQ 当前可见历史顶部" : "未确认历史顶部";
   $("backfill").disabled = !(group?.count);
   $("export").hidden = !(group?.count);
   const busy = state.jobs.some(j => j.group_id === state.group && !terminal(j));
-  $("delete-archive").hidden = !(group?.count);
+  $("export-unmerged").hidden = !(group?.unmerged_count);
+  $("export-unmerged").href = "/api/export?unmerged=1&group=" + encodeURIComponent(state.group);
+  $("delete-archive").hidden = !(group?.count || group?.unmerged_count);
   $("delete-archive").disabled = busy;
   $("export").href = "/api/export?group=" + encodeURIComponent(state.group);
 }
@@ -204,7 +207,7 @@ async function poll() {
     renderJobs();
     renderHeader();
     const changed = state.jobs.filter(j => terminal(j) && !known.has(j.id));
-    if (changed.some(j => j.status === "done" && j.kind !== "doctor")) await loadGroups();
+    if (changed.some(j => j.status === "uncertain" || (j.status === "done" && j.kind !== "doctor"))) await loadGroups();
     if (changed.some(j => j.status === "done" && j.group_id === state.group && (j.count > 0 || j.kind === "delete-archive"))) await loadMessages();
   } finally { polling = false; }
 }

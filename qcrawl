@@ -1,0 +1,11 @@
+#!/usr/bin/python3
+"""qcrawl · 2026-12 · 用 QQ 的 AT-SPI 界面将群聊记录归档到本地。
+用法: ./qcrawl doctor; ./qcrawl list-group; ./qcrawl --help
+"""
+import sys
+
+sys.dont_write_bytecode = True
+from qcrawl_core import main
+
+if __name__ == '__main__':
+    raise SystemExit(main())

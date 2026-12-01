@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import sqlite3
 import sys
+import tempfile
 import time
 import tomllib
 import uuid
@@ -68,6 +69,8 @@ class QQ:
             from gi.repository import Atspi, GLib
         except (ImportError, ValueError) as exc:
             raise CrawlError('系统 Python 无法导入 GI/AT-SPI 2.0') from exc
+        self.directory_delay = .18
+        self.group_hints = {}
         self.a, self.glib_error = Atspi, GLib.Error
         Atspi.init()
         Atspi.set_timeout(900, 1200)
@@ -117,7 +120,7 @@ class QQ:
     def has(self, node, state):
         return node.get_state_set().contains(getattr(self.a.StateType, state))
 
-    def action(self, node, *allowed, focus=False):
+    def action(self, node, *allowed, focus=False, delay=.18):
         if node is None:
             raise CrawlError('找不到目标控件')
         for i in range(node.get_n_actions()):
@@ -129,7 +132,7 @@ class QQ:
                     node.grab_focus()
                 if not node.do_action(i):
                     raise CrawlError(f'QQ 拒绝操作 {name}')
-                time.sleep(.18)
+                time.sleep(delay)
                 return
         raise CrawlError(f'QQ 控件未暴露所需操作: {", ".join(allowed)}')
 
@@ -147,13 +150,19 @@ class QQ:
         return wait_for(lambda: self.find(self.root, 'contact-list'), '未找到群聊目录')
 
     def profile(self):
-        number = self.find(self.root, 'profile__info-uin')
-        name = self.find(self.root, 'profile__info-name')
-        if number and name:
-            gid = group_number([x.get_name() for x in self.children(number)])
-            names = [x.get_name() for x in self.children(name) if x.get_name()]
-            if gid and len(names) == 1:
-                return names[0].strip(), gid
+        number = name = None
+        for node in self.walk(self.root):
+            classes = self.classes(node)
+            if 'profile__info-uin' in classes:
+                number = node
+            elif 'profile__info-name' in classes:
+                name = node
+            if number is not None and name is not None:
+                gid = group_number([x.get_name() for x in self.children(number)])
+                names = [x.get_name() for x in self.children(name) if x.get_name()]
+                if gid and len(names) == 1:
+                    return names[0].strip(), gid
+                break
         return None
 
     def headers(self, pane):
@@ -168,8 +177,8 @@ class QQ:
         if h is None:
             raise CrawlError('群聊分类在扫描期间消失')
         if self.has(h, 'EXPANDED') != expanded:
-            self.action(h, 'press', focus=True)
-            wait_for(lambda: header() is not None and self.has(header(), 'EXPANDED') == expanded,
+            self.action(h, 'press', focus=True, delay=self.directory_delay)
+            wait_for(lambda: (current := header()) is not None and self.has(current, 'EXPANDED') == expanded,
                      '群聊分类未切换展开状态')
 
     def rows(self, pane, label):
@@ -200,10 +209,10 @@ class QQ:
         key = row.get_name()
         previous = self.profile()
         initially_selected = 'list-item--selected' in self.classes(row)
-        for _ in range(3):
-            current = self.profile()
+        for attempt in range(3):
+            current = self.profile() if attempt else previous
             if 'list-item--selected' not in self.classes(row) or not current or current[0] != name:
-                self.action(row, 'check', 'uncheck', 'press', 'click', focus=True)
+                self.action(row, 'check', 'uncheck', 'press', 'click', focus=True, delay=self.directory_delay)
             def matched():
                 selected = [r for r in self.rows(pane, label) if
                             'list-item--selected' in self.classes(r)]
@@ -216,7 +225,7 @@ class QQ:
                 return None
             try:
                 candidate = wait_for(matched, '无法确认群资料与选中的目录项对应', 1.2)
-                time.sleep(.18)
+                time.sleep(max(.12, self.directory_delay))
                 if matched() == candidate:
                     return candidate
             except CrawlError:
@@ -233,14 +242,18 @@ class QQ:
         if not headers:
             raise CrawlError('QQ 未暴露群聊分类')
         groups = {}
-        for label, (_, count) in headers.items():
+        hint = self.group_hints.get(target, {})
+        labels = sorted(headers, key=lambda label: label != hint.get('category'))
+        for label in labels:
+            _, count = headers[label]
             if count == 0:
                 continue
             for other in headers:
                 if other != label:
                     self.set_category(pane, other, False)
             self.set_category(pane, label, True)
-            self.scroll_to(self.headers(pane)[label][0], 'TOP_EDGE')
+            header = wait_for(lambda: self.headers(pane).get(label), '群聊分类在扫描期间消失')[0]
+            self.scroll_to(header, 'TOP_EDGE')
             wait_for(lambda: self.rows(pane, label), '群聊分类没有展示目录项')
             seen = set()
             scanned = set()
@@ -250,7 +263,13 @@ class QQ:
                     break
                 # Selecting a virtual row can scroll and invalidate the other nodes.
                 keyed_rows = ((r, (r.path, r.get_name())) for r in rows)
-                pending = next(((r, key) for r, key in keyed_rows if key not in scanned), None)
+                candidates = [(r, key) for r, key in keyed_rows if key not in scanned]
+                if hint and candidates:
+                    names = {hint.get('name'), hint.get('display_name')}
+                    pending = next(((r, key) for r, key in candidates if self.row_name(r) in names),
+                                   candidates[0])
+                else:
+                    pending = candidates[0] if candidates else None
                 if pending:
                     row, key = pending
                     name = self.row_name(row)
@@ -263,9 +282,9 @@ class QQ:
                         continue
                     scanned.add(key)
                     seen.add(gid)
-                    groups[gid] = {'id': gid, 'name': official_name}
+                    entry = groups.setdefault(gid, {'id': gid, 'name': official_name, 'category': label})
                     if name != official_name:
-                        groups[gid]['display_name'] = name
+                        entry['display_name'] = name
                     self.audit.info('category %s %d/%d', label, len(seen), count)
                     if gid == target:
                         self.action(self.find(self.root, 'profile__contact-chat', '发送群聊消息'), 'press')
@@ -404,7 +423,7 @@ def connect_archive(directory, writable):
     return db
 
 
-def capture(qq, gid, db, max_pages, check=False):
+def capture(qq, gid, db, max_pages, check=False, limit=None):
     history = load_tail(db, gid) if db else []
     if check and not history:
         return 'uncertain', 0, '尚未归档'
@@ -413,7 +432,10 @@ def capture(qq, gid, db, max_pages, check=False):
     merged = page
     for attempt in range(max_pages + 1):
         if history and (end := anchor_end(history, merged)) is not None:
-            records = merged[end:]
+            records = merged[end:][:limit]
+            break
+        if not history and limit is not None and len(merged) >= limit:
+            records = merged[-limit:]
             break
         older = None if attempt == max_pages else qq.changed_page(name, page, 'scrollUp')
         if older is None:
@@ -451,7 +473,59 @@ def settings():
         if not isinstance(archive, str) or not archive.strip():
             raise CrawlError('archive_dir 必须是非空路径')
         data = cfg.parent / Path(archive).expanduser()
-    return cfg, list(dict.fromkeys(groups)), data
+    delay = values.get('directory_delay_ms', 180)
+    ttl = values.get('group_cache_ttl_seconds', 86400)
+    if type(delay) is not int or not 0 <= delay <= 2000:
+        raise CrawlError('directory_delay_ms 必须是 0 到 2000 的整数')
+    if type(ttl) is not int or ttl < 0:
+        raise CrawlError('group_cache_ttl_seconds 必须是非负整数')
+    return cfg, list(dict.fromkeys(groups)), data, delay, ttl
+
+
+def group_cache_path():
+    return Path(os.getenv('XDG_CACHE_HOME') or Path.home() / '.cache') / 'qcrawl' / 'groups.json'
+
+
+def read_group_cache(path, max_age=None):
+    try:
+        if max_age is not None and (not max_age or not 0 <= time.time() - path.stat().st_mtime < max_age):
+            return None
+        rows = json.loads(path.read_text())
+        if isinstance(rows, list) and all(
+            isinstance(row, dict) and all(isinstance(row.get(k), str) for k in ('id', 'name', 'category'))
+            and re.fullmatch(r'[0-9]{5,}', row['id'])
+            and ('display_name' not in row or isinstance(row['display_name'], str))
+            for row in rows
+        ):
+            return rows
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def write_group_cache(path, rows):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False, encoding='utf-8') as out:
+            temporary = Path(out.name)
+            json.dump(rows, out, ensure_ascii=False)
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def print_groups(rows, as_json):
+    if as_json:
+        print(json.dumps([{k: v for k, v in row.items() if k != 'category'} for row in rows],
+                         ensure_ascii=False, indent=2))
+    else:
+        for row in rows:
+            fields = [row['id'], row['name']]
+            if 'display_name' in row:
+                fields.append(row['display_name'])
+            print('\t'.join(' '.join(value.splitlines()).replace('\t', ' ') for value in fields))
 
 
 def lock_ui():
@@ -476,9 +550,12 @@ def main():
     subs.add_parser('config', help='显示配置路径及生效值')
     ls = subs.add_parser('list-group', help='遍历 QQ 群聊目录，不依赖白名单')
     ls.add_argument('--json', action='store_true')
+    ls.add_argument('--refresh', action='store_true', help='忽略缓存，重新扫描并更新缓存')
     for command, help_text in [('crawl', '按群号或白名单续抓'), ('check', '检查已归档群是否有新消息')]:
         sub = subs.add_parser(command, help=help_text)
         sub.add_argument('--group-id', action='append', help='真实 QQ 群号；可重复指定')
+        if command == 'crawl':
+            sub.add_argument('--limit', type=int, help='每群本次最多新增多少条消息')
         sub.add_argument('--max-pages', type=int, default=50 if command == 'crawl' else 5)
     export = subs.add_parser('export', help='将已归档记录按顺序输出为 JSONL')
     export.add_argument('--group-id', required=True)
@@ -487,13 +564,22 @@ def main():
                         format='%(levelname)s [%(run)s] %(message)s')
     ui_fd = None
     try:
-        if args.cmd != 'list-group':
-            cfg, groups, data = settings()
+        cfg, groups, data, delay, ttl = settings()
+        cache = group_cache_path()
         if args.cmd in ('config', 'doctor'):
             print(json.dumps({'config': str(cfg), 'exists': cfg.exists(), 'groups': groups,
-                              'archive_dir': str(data)}, ensure_ascii=False, indent=2))
+                              'archive_dir': str(data), 'directory_delay_ms': delay,
+                              'group_cache_ttl_seconds': ttl, 'group_cache': str(cache)}, ensure_ascii=False, indent=2))
         if args.cmd == 'config':
             return 0
+        if args.cmd == 'list-group' and not args.refresh:
+            cached = read_group_cache(cache, ttl)
+            if cached is not None:
+                print_groups(cached, args.json)
+                return 0
+        limit = getattr(args, 'limit', None)
+        if limit is not None and limit < 1:
+            raise CrawlError('--limit 必须是正整数')
         if args.cmd == 'export':
             db = connect_archive(data, False)
             if db is None:
@@ -521,6 +607,8 @@ def main():
         if args.cmd != 'doctor':
             ui_fd = lock_ui()
         qq = QQ()
+        qq.directory_delay = delay / 1000
+        qq.group_hints = {row['id']: row for row in (read_group_cache(cache) or [])}
         if args.cmd == 'doctor':
             print(f'AT-SPI：可访问；QQ：主窗口可读（PID {qq.app.get_process_id()}）')
             return 0
@@ -530,7 +618,7 @@ def main():
             try:
                 for gid in ids:
                     try:
-                        status, count, detail = capture(qq, gid, db, args.max_pages, args.cmd == 'check')
+                        status, count, detail = capture(qq, gid, db, args.max_pages, args.cmd == 'check', limit)
                     except (CrawlError, qq.glib_error) as exc:
                         status, count, detail = 'uncertain', 0, str(exc)
                     if status == 'uncertain':
@@ -545,14 +633,11 @@ def main():
                     db.close()
             return 2 if uncertain else 0
         rows = qq.groups()
-        if args.json:
-            print(json.dumps(rows, ensure_ascii=False, indent=2))
-        else:
-            for row in rows:
-                fields = [row['id'], row['name']]
-                if 'display_name' in row:
-                    fields.append(row['display_name'])
-                print('\t'.join(' '.join(value.splitlines()).replace('\t', ' ') for value in fields))
+        try:
+            write_group_cache(cache, rows)
+        except OSError as exc:
+            print(f'qcrawl: 无法保存群目录缓存：{exc}', file=sys.stderr)
+        print_groups(rows, args.json)
         return 0
     except (CrawlError, OSError, ValueError, sqlite3.Error) as exc:
         print(f'qcrawl: {exc}', file=sys.stderr)

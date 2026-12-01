@@ -1,0 +1,15 @@
+# Copy to the path shown by ./qcrawl config, then edit.
+# Real QQ group IDs (as strings), from ./qcrawl list-group.
+groups = []
+
+# Default: $XDG_DATA_HOME/qcrawl or ~/.local/share/qcrawl.
+# Relative paths are relative to this config file.
+# archive_dir = "/path/to/qcrawl-data"
+
+# Delay after directory actions, in milliseconds (0–2000).
+# Lower values can be faster; restore the default if QQ misses selections.
+directory_delay_ms = 180
+
+# Reuse complete group listings for this many seconds.
+# 0 makes list-group always scan live; the saved list can still guide crawl.
+group_cache_ttl_seconds = 86400
